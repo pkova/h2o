@@ -67,6 +67,7 @@ struct st_h2o_http1_req_entity_reader {
 struct st_h2o_http1_content_length_entity_reader {
     struct st_h2o_http1_req_entity_reader super;
     size_t content_length;
+    size_t remaining;
 };
 
 struct st_h2o_http1_chunked_entity_reader {
@@ -79,6 +80,7 @@ static void proceed_pull(struct st_h2o_http1_conn_t *conn, size_t nfilled);
 static void finalostream_start_pull(h2o_ostream_t *_self, h2o_ostream_pull_cb cb);
 static void finalostream_send(h2o_ostream_t *_self, h2o_req_t *req, h2o_iovec_t *inbufs, size_t inbufcnt, h2o_send_state_t state);
 static void reqread_on_read(h2o_socket_t *sock, const char *err);
+static void reqread_on_timeout(h2o_timeout_entry_t *entry);
 static int foreach_request(h2o_context_t *ctx, int (*cb)(h2o_req_t *req, void *cbdata), void *cbdata);
 
 const h2o_protocol_callbacks_t H2O_HTTP1_CALLBACKS = {
@@ -134,8 +136,9 @@ static void set_timeout(struct st_h2o_http1_conn_t *conn, h2o_timeout_t *timeout
 
 static void process_request(struct st_h2o_http1_conn_t *conn)
 {
-    if (conn->sock->ssl == NULL && conn->req.upgrade.base != NULL && conn->super.ctx->globalconf->http1.upgrade_to_http2 &&
-        conn->req.upgrade.len >= 3 && h2o_lcstris(conn->req.upgrade.base, 3, H2O_STRLIT("h2c")) &&
+    if (conn->req.body_sink.on_data == NULL && conn->req.body_sink.on_abort == NULL && conn->sock->ssl == NULL &&
+        conn->req.upgrade.base != NULL && conn->super.ctx->globalconf->http1.upgrade_to_http2 && conn->req.upgrade.len >= 3 &&
+        h2o_lcstris(conn->req.upgrade.base, 3, H2O_STRLIT("h2c")) &&
         (conn->req.upgrade.len == 3 ||
          (conn->req.upgrade.len == 6 && (memcmp(conn->req.upgrade.base + 3, H2O_STRLIT("-14")) == 0 ||
                                          memcmp(conn->req.upgrade.base + 3, H2O_STRLIT("-16")) == 0)))) {
@@ -158,7 +161,48 @@ static void process_request(struct st_h2o_http1_conn_t *conn)
     }
 
 DECL_ENTITY_READ_SEND_ERROR_XXX(400)
+DECL_ENTITY_READ_SEND_ERROR_XXX(403)
+DECL_ENTITY_READ_SEND_ERROR_XXX(404)
+DECL_ENTITY_READ_SEND_ERROR_XXX(405)
 DECL_ENTITY_READ_SEND_ERROR_XXX(413)
+DECL_ENTITY_READ_SEND_ERROR_XXX(500)
+DECL_ENTITY_READ_SEND_ERROR_XXX(503)
+
+static void entity_read_send_error_status(struct st_h2o_http1_conn_t *conn, int status)
+{
+    if (status < 400 || status > 599)
+        status = 400;
+    switch (status) {
+    case 400:
+        entity_read_send_error_400(conn, "Bad Request", "rejected");
+        break;
+    case 403:
+        entity_read_send_error_403(conn, "Forbidden", "forbidden");
+        break;
+    case 404:
+        entity_read_send_error_404(conn, "Not Found", "not found");
+        break;
+    case 405:
+        entity_read_send_error_405(conn, "Method Not Allowed", "method not allowed");
+        break;
+    case 413:
+        entity_read_send_error_413(conn, "Request Entity Too Large", "request entity is too large");
+        break;
+    case 500:
+        entity_read_send_error_500(conn, "Internal Server Error", "internal server error");
+        break;
+    case 503:
+        entity_read_send_error_503(conn, "Service Unavailable", "service unavailable");
+        break;
+    default:
+        conn->_req_entity_reader = NULL;
+        set_timeout(conn, NULL, NULL);
+        h2o_socket_read_stop(conn->sock);
+        conn->req.http1_is_persistent = 0;
+        h2o_send_error_generic(&conn->req, status, "Rejected", "rejected", H2O_SEND_ERROR_HTTP1_CLOSE_CONNECTION);
+        break;
+    }
+}
 
 static void on_entity_read_complete(struct st_h2o_http1_conn_t *conn)
 {
@@ -172,8 +216,43 @@ static void handle_chunked_entity_read(struct st_h2o_http1_conn_t *conn)
 {
     struct st_h2o_http1_chunked_entity_reader *reader = (void *)conn->_req_entity_reader;
     h2o_buffer_t *inbuf = conn->sock->input;
-    size_t bufsz;
+    size_t bufsz, max_entity;
     ssize_t ret;
+
+    if (conn->req.body_sink.on_data != NULL) {
+        size_t orig_sz = inbuf->size;
+        if (orig_sz == 0)
+            return;
+        bufsz = orig_sz;
+        ret = phr_decode_chunked(&reader->decoder, inbuf->bytes, &bufsz);
+        if (ret == -1) {
+            entity_read_send_error_400(conn, "Invalid Request", "broken chunked-encoding");
+            return;
+        }
+        if (bufsz > 0) {
+            if (conn->req.body_sink.on_data(conn->req.body_sink.ctx, inbuf->bytes, bufsz) != 0) {
+                entity_read_send_error_500(conn, "Internal Server Error", "body sink error");
+                return;
+            }
+            conn->req.body_sink.received += bufsz;
+        }
+        if (ret == -2) {
+            if (bufsz > 0)
+                set_timeout(conn, &conn->super.ctx->http1.req_timeout, reqread_on_timeout);
+            h2o_buffer_consume(&conn->sock->input, orig_sz);
+            return;
+        }
+        /* complete: ret trailing pipelined bytes follow bufsz */
+        if (ret == 0) {
+            h2o_buffer_consume(&conn->sock->input, orig_sz);
+        } else {
+            inbuf->size = bufsz + (size_t)ret;
+            h2o_buffer_consume(&conn->sock->input, bufsz);
+        }
+        conn->req.entity = h2o_iovec_init(NULL, 0);
+        on_entity_read_complete(conn);
+        return;
+    }
 
     /* decode the incoming data */
     if ((bufsz = inbuf->size - reader->prev_input_size) == 0)
@@ -181,7 +260,9 @@ static void handle_chunked_entity_read(struct st_h2o_http1_conn_t *conn)
     ret = phr_decode_chunked(&reader->decoder, inbuf->bytes + reader->prev_input_size, &bufsz);
     inbuf->size = reader->prev_input_size + bufsz;
     reader->prev_input_size = inbuf->size;
-    if (ret != -1 && inbuf->size - conn->_reqsize >= conn->super.ctx->globalconf->max_request_entity_size) {
+    max_entity = conn->req.body_sink.max_entity_size ? conn->req.body_sink.max_entity_size
+                                                     : conn->super.ctx->globalconf->max_request_entity_size;
+    if (ret != -1 && inbuf->size - conn->_reqsize > max_entity) {
         entity_read_send_error_413(conn, "Request Entity Too Large", "request entity is too large");
         return;
     }
@@ -219,6 +300,26 @@ static void handle_content_length_entity_read(struct st_h2o_http1_conn_t *conn)
 {
     struct st_h2o_http1_content_length_entity_reader *reader = (void *)conn->_req_entity_reader;
 
+    if (conn->req.body_sink.on_data != NULL) {
+        size_t avail = conn->sock->input->size;
+        size_t take = avail < reader->remaining ? avail : reader->remaining;
+        if (take > 0) {
+            if (conn->req.body_sink.on_data(conn->req.body_sink.ctx, conn->sock->input->bytes, take) != 0) {
+                entity_read_send_error_500(conn, "Internal Server Error", "body sink error");
+                return;
+            }
+            conn->req.body_sink.received += take;
+            h2o_buffer_consume(&conn->sock->input, take);
+            reader->remaining -= take;
+            set_timeout(conn, &conn->super.ctx->http1.req_timeout, reqread_on_timeout);
+        }
+        if (reader->remaining == 0) {
+            conn->req.entity = h2o_iovec_init(NULL, 0);
+            on_entity_read_complete(conn);
+        }
+        return;
+    }
+
     /* wait until: reqsize == conn->_input.size */
     if (conn->sock->input->size < conn->_reqsize)
         return;
@@ -235,36 +336,60 @@ static int create_content_length_entity_reader(struct st_h2o_http1_conn_t *conn,
 
     reader->super.handle_incoming_entity = handle_content_length_entity_read;
     reader->content_length = content_length;
-    conn->_reqsize += content_length;
+    reader->remaining = content_length;
+    if (conn->req.body_sink.on_data == NULL) {
+        conn->_reqsize += content_length;
+    }
 
     return 0;
 }
 
 static int create_entity_reader(struct st_h2o_http1_conn_t *conn, const struct phr_header *entity_header)
 {
-    /* strlen("content-length") is unequal to sizeof("transfer-encoding"), and thus checking the length only is sufficient */
+    int is_chunked = 0, streaming = 0;
+    size_t content_length = 0, max_entity;
+
+    /* parse entity header BEFORE potentially consuming conn->sock->input */
     if (entity_header->name_len == sizeof("transfer-encoding") - 1) {
-        /* transfer-encoding */
         if (!h2o_lcstris(entity_header->value, entity_header->value_len, H2O_STRLIT("chunked"))) {
             entity_read_send_error_400(conn, "Invalid Request", "unknown transfer-encoding");
             return -1;
         }
-        return create_chunked_entity_reader(conn);
+        is_chunked = 1;
     } else {
-        /* content-length */
-        size_t content_length = h2o_strtosize(entity_header->value, entity_header->value_len);
+        content_length = h2o_strtosize(entity_header->value, entity_header->value_len);
         if (content_length == SIZE_MAX) {
             entity_read_send_error_400(conn, "Invalid Request", "broken content-length header");
             return -1;
         }
-        if (content_length > conn->super.ctx->globalconf->max_request_entity_size) {
+    }
+
+    if ((is_chunked || content_length != 0) && conn->super.ctx->globalconf->on_req_body_start != NULL) {
+        int sr = conn->super.ctx->globalconf->on_req_body_start(&conn->req, &conn->req.body_sink);
+        if (sr < 0) {
+            entity_read_send_error_status(conn, -sr);
+            return -1;
+        }
+        if (sr > 0 && conn->req.body_sink.on_data != NULL) {
+            streaming = 1;
+            h2o_buffer_consume(&conn->sock->input, conn->_reqsize);
+            conn->_reqsize = 0;
+        } else {
+            conn->req.body_sink.on_data = NULL;
+        }
+    }
+
+    if (is_chunked) {
+        return create_chunked_entity_reader(conn);
+    } else {
+        max_entity = conn->req.body_sink.max_entity_size ? conn->req.body_sink.max_entity_size
+                                                         : conn->super.ctx->globalconf->max_request_entity_size;
+        if (!streaming && content_length > max_entity) {
             entity_read_send_error_413(conn, "Request Entity Too Large", "request entity is too large");
             return -1;
         }
-        return create_content_length_entity_reader(conn, (size_t)content_length);
+        return create_content_length_entity_reader(conn, content_length);
     }
-    /* failed */
-    return -1;
 }
 
 static ssize_t init_headers(h2o_mem_pool_t *pool, h2o_headers_t *headers, const struct phr_header *src, size_t len,
@@ -443,6 +568,7 @@ static void handle_incoming_request(struct st_h2o_http1_conn_t *conn)
     default: // parse complete
         conn->_reqsize = reqlen;
         if ((entity_body_header_index = fixup_request(conn, headers, num_headers, minor_version, &expect)) != -1) {
+            int has_expect_100 = 0;
             conn->req.timestamps.request_body_begin_at = *h2o_get_timestamp(conn->super.ctx, NULL, NULL);
             if (expect.base != NULL) {
                 if (!h2o_lcstris(expect.base, expect.len, H2O_STRLIT("100-continue"))) {
@@ -452,11 +578,12 @@ static void handle_incoming_request(struct st_h2o_http1_conn_t *conn)
                                        H2O_SEND_ERROR_HTTP1_CLOSE_CONNECTION);
                     return;
                 }
+                has_expect_100 = 1;
             }
             if (create_entity_reader(conn, headers + entity_body_header_index) != 0) {
                 return;
             }
-            if (expect.base != NULL) {
+            if (has_expect_100) {
                 static const h2o_iovec_t res = H2O_IOVEC_STRLIT("HTTP/1.1 100 Continue\r\n\r\n");
                 h2o_socket_write(conn->sock, (void *)&res, 1, on_continue_sent);
                 /* processing of the incoming entity is postponed until the 100 response is sent */

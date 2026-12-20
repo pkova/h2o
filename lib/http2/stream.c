@@ -77,6 +77,8 @@ void h2o_http2_stream_close(h2o_http2_conn_t *conn, h2o_http2_stream_t *stream)
 
 void h2o_http2_stream_reset(h2o_http2_conn_t *conn, h2o_http2_stream_t *stream)
 {
+    stream->req.body_sink.drop_body = 0;
+
     switch (stream->state) {
     case H2O_HTTP2_STREAM_STATE_IDLE:
     case H2O_HTTP2_STREAM_STATE_RECV_HEADERS:
@@ -403,6 +405,11 @@ void h2o_http2_stream_send_pending_data(h2o_http2_conn_t *conn, h2o_http2_stream
 void h2o_http2_stream_proceed(h2o_http2_conn_t *conn, h2o_http2_stream_t *stream)
 {
     if (stream->state == H2O_HTTP2_STREAM_STATE_END_STREAM) {
+        if (stream->req.body_sink.drop_body && conn->state < H2O_HTTP2_CONN_STATE_IS_CLOSING) {
+            /* RFC 7540 Section 8.1: signal client to stop sending remaining request body with NO_ERROR */
+            h2o_http2__encode_rst_stream_frame(&conn->_write.buf, stream->stream_id, -H2O_HTTP2_ERROR_NONE);
+            h2o_http2_conn_request_write(conn);
+        }
         h2o_http2_stream_close(conn, stream);
     } else {
         h2o_proceed_response(&stream->req);

@@ -191,11 +191,13 @@ static void execute_or_enqueue_request(h2o_http2_conn_t *conn, h2o_http2_stream_
 {
     assert(stream->state < H2O_HTTP2_STREAM_STATE_REQ_PENDING);
 
-    if (stream->_req_body != NULL && stream->_expected_content_length != SIZE_MAX &&
-        stream->_req_body->size != stream->_expected_content_length) {
-        stream_send_error(conn, stream->stream_id, H2O_HTTP2_ERROR_PROTOCOL);
-        h2o_http2_stream_reset(conn, stream);
-        return;
+    if (stream->_req_body != NULL && stream->_expected_content_length != SIZE_MAX) {
+        size_t got = stream->req.body_sink.on_data != NULL ? stream->req.body_sink.received : stream->_req_body->size;
+        if (got != stream->_expected_content_length) {
+            stream_send_error(conn, stream->stream_id, H2O_HTTP2_ERROR_PROTOCOL);
+            h2o_http2_stream_reset(conn, stream);
+            return;
+        }
     }
 
     h2o_http2_stream_set_state(conn, stream, H2O_HTTP2_STREAM_STATE_REQ_PENDING);
@@ -335,6 +337,59 @@ static int update_stream_output_window(h2o_http2_stream_t *stream, ssize_t delta
     return 0;
 }
 
+static void send_early_error_response(h2o_http2_conn_t *conn, h2o_http2_stream_t *stream, int status, int drop_body)
+{
+    const char *reason = "Rejected", *body = "rejected";
+
+    if (status < 400 || status > 599)
+        status = 400;
+    switch (status) {
+    case 400:
+        reason = "Bad Request";
+        conn->super.ctx->emitted_error_status[H2O_STATUS_ERROR_400]++;
+        break;
+    case 403:
+        reason = "Forbidden";
+        body = "forbidden";
+        conn->super.ctx->emitted_error_status[H2O_STATUS_ERROR_403]++;
+        break;
+    case 404:
+        reason = "Not Found";
+        body = "not found";
+        conn->super.ctx->emitted_error_status[H2O_STATUS_ERROR_404]++;
+        break;
+    case 405:
+        reason = "Method Not Allowed";
+        body = "method not allowed";
+        conn->super.ctx->emitted_error_status[H2O_STATUS_ERROR_405]++;
+        break;
+    case 413:
+        reason = "Request Entity Too Large";
+        body = "request entity is too large";
+        conn->super.ctx->emitted_error_status[H2O_STATUS_ERROR_413]++;
+        break;
+    case 500:
+        reason = "Internal Server Error";
+        body = "internal server error";
+        conn->super.ctx->emitted_error_status[H2O_STATUS_ERROR_500]++;
+        break;
+    case 503:
+        reason = "Service Unavailable";
+        body = "service unavailable";
+        conn->super.ctx->emitted_error_status[H2O_STATUS_ERROR_503]++;
+        break;
+    default:
+        break;
+    }
+
+    if (stream->_req_body != NULL)
+        h2o_buffer_dispose(&stream->_req_body);
+    stream->req.body_sink.drop_body = drop_body ? 1 : 0;
+    h2o_http2_stream_set_state(conn, stream, H2O_HTTP2_STREAM_STATE_REQ_PENDING);
+    h2o_http2_stream_set_state(conn, stream, H2O_HTTP2_STREAM_STATE_SEND_HEADERS);
+    h2o_send_error_generic(&stream->req, status, reason, body, 0);
+}
+
 static int handle_incoming_request(h2o_http2_conn_t *conn, h2o_http2_stream_t *stream, const uint8_t *src, size_t len,
                                    const char **err_desc)
 {
@@ -376,6 +431,21 @@ static int handle_incoming_request(h2o_http2_conn_t *conn, h2o_http2_stream_t *s
     if (stream->_req_body == NULL) {
         execute_or_enqueue_request(conn, stream);
     } else {
+        if (conn->super.ctx->globalconf->on_req_body_start != NULL && stream->_expected_content_length != 0) {
+            int sr = conn->super.ctx->globalconf->on_req_body_start(&stream->req, &stream->req.body_sink);
+            if (sr < 0) {
+                send_early_error_response(conn, stream, -sr, 1);
+                return 0;
+            }
+            if (sr == 0)
+                stream->req.body_sink.on_data = NULL;
+            if (stream->req.body_sink.on_data == NULL && stream->req.body_sink.max_entity_size != 0 &&
+                stream->_expected_content_length != SIZE_MAX &&
+                stream->_expected_content_length > stream->req.body_sink.max_entity_size) {
+                send_early_error_response(conn, stream, 413, 1);
+                return 0;
+            }
+        }
         h2o_http2_stream_set_state(conn, stream, H2O_HTTP2_STREAM_STATE_RECV_BODY);
     }
     return 0;
@@ -392,11 +462,16 @@ static int handle_trailing_headers(h2o_http2_conn_t *conn, h2o_http2_stream_t *s
     size_t dummy_content_length;
     int ret;
 
-    assert(stream->state == H2O_HTTP2_STREAM_STATE_RECV_BODY);
+    assert(stream->state == H2O_HTTP2_STREAM_STATE_RECV_BODY || stream->req.body_sink.drop_body);
 
     if ((ret = h2o_hpack_parse_headers(&stream->req, &conn->_input_header_table, src, len, NULL, &dummy_content_length, NULL,
                                        err_desc)) != 0)
         return ret;
+
+    if (stream->req.body_sink.drop_body) {
+        stream->req.body_sink.drop_body = 0;
+        return 0;
+    }
 
     execute_or_enqueue_request(conn, stream);
     return 0;
@@ -420,7 +495,8 @@ static ssize_t expect_continuation_of_headers(h2o_http2_conn_t *conn, const uint
         return 0;
 
     if ((stream = h2o_http2_conn_get_stream(conn, frame.stream_id)) == NULL ||
-        !(stream->state == H2O_HTTP2_STREAM_STATE_RECV_HEADERS || stream->state == H2O_HTTP2_STREAM_STATE_RECV_BODY)) {
+        !(stream->state == H2O_HTTP2_STREAM_STATE_RECV_HEADERS || stream->state == H2O_HTTP2_STREAM_STATE_RECV_BODY ||
+          stream->req.body_sink.drop_body)) {
         *err_desc = "unexpected stream id in CONTINUATION frame";
         return H2O_HTTP2_ERROR_PROTOCOL;
     }
@@ -518,30 +594,66 @@ static int handle_data_frame(h2o_http2_conn_t *conn, h2o_http2_frame_t *frame, c
             *err_desc = "invalid DATA frame";
             return H2O_HTTP2_ERROR_PROTOCOL;
         }
+    } else if (stream->req.body_sink.drop_body) {
+        if ((frame->flags & H2O_HTTP2_FRAME_FLAG_END_STREAM) != 0)
+            stream->req.body_sink.drop_body = 0;
+        stream = NULL;
     } else if (stream->state != H2O_HTTP2_STREAM_STATE_RECV_BODY) {
         stream_send_error(conn, frame->stream_id, H2O_HTTP2_ERROR_STREAM_CLOSED);
         h2o_http2_stream_reset(conn, stream);
         stream = NULL;
-    } else if (stream->_req_body->size + payload.length > conn->super.ctx->globalconf->max_request_entity_size) {
-        stream_send_error(conn, frame->stream_id, H2O_HTTP2_ERROR_REFUSED_STREAM);
+    } else if (stream->req.body_sink.on_data != NULL) {
+        if (stream->_expected_content_length != SIZE_MAX &&
+            payload.length > stream->_expected_content_length - stream->req.body_sink.received) {
+            stream_send_error(conn, frame->stream_id, H2O_HTTP2_ERROR_PROTOCOL);
+            h2o_http2_stream_reset(conn, stream);
+            stream = NULL;
+        } else if (payload.length > 0 &&
+                   stream->req.body_sink.on_data(stream->req.body_sink.ctx, payload.data, payload.length) != 0) {
+            stream_send_error(conn, frame->stream_id, H2O_HTTP2_ERROR_INTERNAL);
+            h2o_http2_stream_reset(conn, stream);
+            stream = NULL;
+        } else {
+            stream->req.body_sink.received += payload.length;
+            if ((frame->flags & H2O_HTTP2_FRAME_FLAG_END_STREAM) != 0) {
+                stream->req.entity = h2o_iovec_init(NULL, 0);
+                execute_or_enqueue_request(conn, stream);
+                stream = NULL;
+            }
+        }
+    } else if (stream->_expected_content_length != SIZE_MAX &&
+               payload.length > stream->_expected_content_length - stream->_req_body->size) {
+        stream_send_error(conn, frame->stream_id, H2O_HTTP2_ERROR_PROTOCOL);
         h2o_http2_stream_reset(conn, stream);
         stream = NULL;
     } else {
-        h2o_iovec_t buf = h2o_buffer_reserve(&stream->_req_body, payload.length);
-        if (buf.base != NULL) {
-            memcpy(buf.base, payload.data, payload.length);
-            stream->_req_body->size += payload.length;
-            /* handle request if request body is complete */
-            if ((frame->flags & H2O_HTTP2_FRAME_FLAG_END_STREAM) != 0) {
-                stream->req.entity = h2o_iovec_init(stream->_req_body->bytes, stream->_req_body->size);
-                execute_or_enqueue_request(conn, stream);
-                stream = NULL; /* no need to send window update for this stream */
+        size_t max_entity = stream->req.body_sink.max_entity_size ? stream->req.body_sink.max_entity_size
+                                                                  : conn->super.ctx->globalconf->max_request_entity_size;
+        if (stream->_req_body->size > max_entity || payload.length > max_entity - stream->_req_body->size) {
+            if (stream->req.body_sink.max_entity_size != 0) {
+                send_early_error_response(conn, stream, 413, (frame->flags & H2O_HTTP2_FRAME_FLAG_END_STREAM) == 0);
+            } else {
+                stream_send_error(conn, frame->stream_id, H2O_HTTP2_ERROR_REFUSED_STREAM);
+                h2o_http2_stream_reset(conn, stream);
             }
-        } else {
-            /* memory allocation failed */
-            stream_send_error(conn, frame->stream_id, H2O_HTTP2_ERROR_STREAM_CLOSED);
-            h2o_http2_stream_reset(conn, stream);
             stream = NULL;
+        } else {
+            h2o_iovec_t buf = h2o_buffer_reserve(&stream->_req_body, payload.length);
+            if (buf.base != NULL) {
+                memcpy(buf.base, payload.data, payload.length);
+                stream->_req_body->size += payload.length;
+                /* handle request if request body is complete */
+                if ((frame->flags & H2O_HTTP2_FRAME_FLAG_END_STREAM) != 0) {
+                    stream->req.entity = h2o_iovec_init(stream->_req_body->bytes, stream->_req_body->size);
+                    execute_or_enqueue_request(conn, stream);
+                    stream = NULL; /* no need to send window update for this stream */
+                }
+            } else {
+                /* memory allocation failed */
+                stream_send_error(conn, frame->stream_id, H2O_HTTP2_ERROR_STREAM_CLOSED);
+                h2o_http2_stream_reset(conn, stream);
+                stream = NULL;
+            }
         }
     }
 
@@ -568,13 +680,14 @@ static int handle_headers_frame(h2o_http2_conn_t *conn, h2o_http2_frame_t *frame
     }
     if (!(conn->pull_stream_ids.max_open < frame->stream_id)) {
         if ((stream = h2o_http2_conn_get_stream(conn, frame->stream_id)) != NULL &&
-            stream->state == H2O_HTTP2_STREAM_STATE_RECV_BODY) {
+            (stream->state == H2O_HTTP2_STREAM_STATE_RECV_BODY || stream->req.body_sink.drop_body)) {
             /* is a trailer */
             if ((frame->flags & H2O_HTTP2_FRAME_FLAG_END_STREAM) == 0) {
                 *err_desc = "trailing HEADERS frame MUST have END_STREAM flag set";
                 return H2O_HTTP2_ERROR_PROTOCOL;
             }
-            stream->req.entity = h2o_iovec_init(stream->_req_body->bytes, stream->_req_body->size);
+            if (!stream->req.body_sink.drop_body)
+                stream->req.entity = h2o_iovec_init(stream->_req_body->bytes, stream->_req_body->size);
             if ((frame->flags & H2O_HTTP2_FRAME_FLAG_END_HEADERS) == 0)
                 goto PREPARE_FOR_CONTINUATION;
             return handle_trailing_headers(conn, stream, payload.headers, payload.headers_len, err_desc);

@@ -308,6 +308,30 @@ typedef struct st_h2o_status_handler_t {
     h2o_iovec_t (* final)(void *ctx, h2o_globalconf_t *gconf, h2o_req_t *req); /* mandatory, will be passed the optional context */
 } h2o_status_handler_t;
 
+typedef struct st_h2o_body_sink_t {
+    /**
+     * streaming body callback (returns 0 on success, non-zero on error)
+     */
+    int (*on_data)(void *ctx, const void *buf, size_t len);
+    /**
+     * abort callback invoked by h2o_dispose_request if non-NULL. Handlers taking ownership of ctx must clear it.
+     */
+    void (*on_abort)(void *ctx);
+    void *ctx;
+    /**
+     * total request body bytes delivered to on_data (HTTP/1.1 and HTTP/2)
+     */
+    size_t received;
+    /**
+     * optional per-request entity limit applied when buffering (on_data == NULL). Zero uses globalconf->max_request_entity_size.
+     */
+    size_t max_entity_size;
+    /**
+     * internal HTTP/2 flag set while draining frames of an early-rejected request body
+     */
+    unsigned char drop_body;
+} h2o_body_sink_t;
+
 typedef H2O_VECTOR(h2o_status_handler_t) h2o_status_callbacks_t;
 struct st_h2o_globalconf_t {
     /**
@@ -326,6 +350,11 @@ struct st_h2o_globalconf_t {
      * maximum size of the accepted request entity (e.g. POST data)
      */
     size_t max_request_entity_size;
+    /**
+     * optional streaming request body sink hook (returns 0=buffer, >0=stream with sink->on_data, <0=-http_status in 400..599)
+     */
+    int (*on_req_body_start)(h2o_req_t *req, h2o_body_sink_t *sink);
+    void *on_req_body_ctx;
     /**
      * maximum count for delegations
      */
@@ -1065,6 +1094,11 @@ struct st_h2o_req_t {
      * preferred chunk size by the ostream
      */
     size_t preferred_chunk_size;
+
+    /**
+     * optional streaming request body sink (zeroed on h2o_init_request, not copied by h2o_init_request copy mode)
+     */
+    h2o_body_sink_t body_sink;
 
     /* internal structure */
     h2o_generator_t *_generator;

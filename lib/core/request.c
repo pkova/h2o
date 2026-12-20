@@ -287,6 +287,13 @@ void h2o_init_request(h2o_req_t *req, h2o_conn_t *conn, h2o_req_t *src)
 
 void h2o_dispose_request(h2o_req_t *req)
 {
+    if (req->body_sink.on_abort != NULL) {
+        req->body_sink.on_abort(req->body_sink.ctx);
+        req->body_sink.on_abort = NULL;
+        req->body_sink.on_data = NULL;
+        req->body_sink.ctx = NULL;
+    }
+
     close_generator_and_filters(req);
 
     h2o_timeout_unlink(&req->_timeout_entry);
